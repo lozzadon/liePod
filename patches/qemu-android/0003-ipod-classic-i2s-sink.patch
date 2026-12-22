@@ -1,0 +1,232 @@
+From: liePod <liepod@local>
+Subject: [PATCH 3/5] ipod_classic: add batched PCM sink callback to S5L8702 I2S model
+
+diff --git a/include/hw/arm/ipod_classic/ipod_classic_i2s.h b/include/hw/arm/ipod_classic/ipod_classic_i2s.h
+--- a/include/hw/arm/ipod_classic/ipod_classic_i2s.h
++++ b/include/hw/arm/ipod_classic/ipod_classic_i2s.h
+@@ -103,4 +103,27 @@
+ /* Give the I2S the DMAC0 it paces. Called from the machine after both exist. */
+ void ipod_classic_i2s_set_dmac0(IPodClassicI2SState *s, PL080State *dmac0);
+ 
++/*
++ * Register an optional host PCM sink receiving interleaved 16-bit signed
++ * little-endian stereo frames when AUDIOLIVE=1. Independent of AUD_open_out,
++ * so embedded builds without an audio backend (e.g. Android) receive PCM
++ * directly. Batched in >= 128-frame chunks, with tail flushes on each drain
++ * tick and TX stop. Sample rate is snapped via i2s_wav_rate_from_div().
++ *
++ * Threading & lifetime contract:
++ * - Updates are serialized by an internal mutex; this function may be called
++ *   before qemu_init() or later to replace/unregister (pass cb = NULL).
++ * - The internal mutex is NEVER held while invoking `cb`, so calling
++ *   ipod_classic_i2s_set_pcm_sink() from `cb` will not deadlock.
++ * - Because `cb` runs unlocked on the QEMU vCPU/main-loop thread with a
++ *   snapshotted (cb, opaque) pair and stack-copied PCM batch, callers
++ *   unregistering during teardown must keep `opaque` (and `cb`) valid until
++ *   any already-in-flight invocation finishes or the VM thread has stopped.
++ */
++void ipod_classic_i2s_set_pcm_sink(void (*cb)(const int16_t *pcm,
++                                              size_t frames,
++                                              uint32_t rate,
++                                              void *opaque),
++                                   void *opaque);
++
+ #endif
+diff --git a/hw/arm/ipod_classic/ipod_classic_i2s.c b/hw/arm/ipod_classic/ipod_classic_i2s.c
+--- a/hw/arm/ipod_classic/ipod_classic_i2s.c
++++ b/hw/arm/ipod_classic/ipod_classic_i2s.c
+@@ -42,6 +42,8 @@
+ #include "hw/arm/ipod_classic/ipod_classic_hle_np.h"
+ #include "hw/arm/ipod_classic/ipod_classic_np_overlay.h"
+ 
++#include <pthread.h>
++
+ /* ------------------------------------------------------------- tracing */
+ 
+ static int i2strace = -1;
+@@ -352,6 +354,89 @@
+     return audiolive == 1;
+ }
+ 
++#define I2S_SINK_BATCH_FRAMES 128u
++
++typedef void (*i2s_pcm_sink_fn)(const int16_t *pcm, size_t frames,
++                                uint32_t rate, void *opaque);
++
++static pthread_mutex_t i2s_sink_lock = PTHREAD_MUTEX_INITIALIZER;
++static i2s_pcm_sink_fn i2s_pcm_sink_cb;
++static void *i2s_pcm_sink_opaque;
++static int16_t i2s_sink_buf[I2S_SINK_BATCH_FRAMES * 2];
++static size_t i2s_sink_bytes;
++static uint32_t i2s_sink_rate;
++
++static bool i2s_pcm_sink_registered(void)
++{
++    bool registered;
++
++    pthread_mutex_lock(&i2s_sink_lock);
++    registered = (i2s_pcm_sink_cb != NULL);
++    pthread_mutex_unlock(&i2s_sink_lock);
++    return registered;
++}
++
++static void i2s_sink_take_batch_locked(int16_t *local_buf, size_t *out_frames,
++                                       uint32_t *out_rate,
++                                       i2s_pcm_sink_fn *out_cb,
++                                       void **out_opaque)
++{
++    size_t frames = i2s_sink_bytes / 4;
++    size_t consumed;
++    uint8_t *raw = (uint8_t *)i2s_sink_buf;
++
++    if (!i2s_pcm_sink_cb || frames == 0) {
++        *out_frames = 0;
++        *out_cb = NULL;
++        *out_opaque = NULL;
++        return;
++    }
++    if (frames > I2S_SINK_BATCH_FRAMES) {
++        frames = I2S_SINK_BATCH_FRAMES;
++    }
++    consumed = frames * 4;
++    memcpy(local_buf, i2s_sink_buf, consumed);
++    if (i2s_sink_bytes > consumed) {
++        memmove(raw, raw + consumed, i2s_sink_bytes - consumed);
++    }
++    i2s_sink_bytes -= consumed;
++    *out_frames = frames;
++    *out_rate = i2s_sink_rate ? i2s_sink_rate : I2S_LIVE_DEFAULT_RATE;
++    *out_cb = i2s_pcm_sink_cb;
++    *out_opaque = i2s_pcm_sink_opaque;
++}
++
++static void i2s_pcm_sink_flush(void)
++{
++    int16_t local_buf[I2S_SINK_BATCH_FRAMES * 2];
++    i2s_pcm_sink_fn cb = NULL;
++    void *opaque = NULL;
++    size_t frames = 0;
++    uint32_t rate = I2S_LIVE_DEFAULT_RATE;
++
++    pthread_mutex_lock(&i2s_sink_lock);
++    i2s_sink_take_batch_locked(local_buf, &frames, &rate, &cb, &opaque);
++    pthread_mutex_unlock(&i2s_sink_lock);
++
++    if (cb && frames > 0) {
++        cb(local_buf, frames, rate, opaque);
++    }
++}
++
++void ipod_classic_i2s_set_pcm_sink(void (*cb)(const int16_t *pcm,
++                                              size_t frames,
++                                              uint32_t rate,
++                                              void *opaque),
++                                   void *opaque)
++{
++    pthread_mutex_lock(&i2s_sink_lock);
++    i2s_pcm_sink_cb = cb;
++    i2s_pcm_sink_opaque = opaque;
++    i2s_sink_bytes = 0;
++    i2s_sink_rate = 0;
++    pthread_mutex_unlock(&i2s_sink_lock);
++}
++
+ static uint32_t i2s_live_used(void)
+ {
+     return i2s_live.wr - i2s_live.rd;
+@@ -392,7 +477,7 @@
+         .endianness = 0,
+     };
+ 
+-    if (!i2s_live_on()) {
++    if (!i2s_live_on() || i2s_pcm_sink_registered()) {
+         return;
+     }
+     if (!i2s_live.registered) {
+@@ -415,7 +500,58 @@
+ {
+     uint32_t rate;
+ 
+-    if (!i2s_live_on() || !i2s_live.voice) {
++    if (!i2s_live_on()) {
++        return;
++    }
++    if (size > 4) {
++        size = 4;
++    }
++    {
++        uint32_t sink_rate = i2s_wav_rate_from_div(s->clkdiv);
++        bool handled = false;
++        unsigned i = 0;
++
++        while (i < size) {
++            int16_t local_buf[I2S_SINK_BATCH_FRAMES * 2];
++            i2s_pcm_sink_fn cb = NULL;
++            void *opaque = NULL;
++            size_t frames = 0;
++            uint32_t flush_rate = I2S_LIVE_DEFAULT_RATE;
++
++            pthread_mutex_lock(&i2s_sink_lock);
++            if (!i2s_pcm_sink_cb) {
++                pthread_mutex_unlock(&i2s_sink_lock);
++                break;
++            }
++            handled = true;
++            if (i2s_sink_rate && sink_rate != i2s_sink_rate &&
++                i2s_sink_bytes >= 4) {
++                i2s_sink_take_batch_locked(local_buf, &frames, &flush_rate,
++                                           &cb, &opaque);
++            } else {
++                uint8_t *dst = (uint8_t *)i2s_sink_buf;
++
++                i2s_sink_rate = sink_rate;
++                while (i < size && i2s_sink_bytes < sizeof(i2s_sink_buf)) {
++                    dst[i2s_sink_bytes++] = (value >> (8 * i)) & 0xff;
++                    i++;
++                }
++                if (i2s_sink_bytes >= sizeof(i2s_sink_buf)) {
++                    i2s_sink_take_batch_locked(local_buf, &frames, &flush_rate,
++                                               &cb, &opaque);
++                }
++            }
++            pthread_mutex_unlock(&i2s_sink_lock);
++
++            if (cb && frames > 0) {
++                cb(local_buf, frames, flush_rate, opaque);
++            }
++        }
++        if (handled) {
++            return;
++        }
++    }
++    if (!i2s_live.voice) {
+         return;
+     }
+     rate = i2s_sample_rate(s);
+@@ -495,6 +631,7 @@
+ 
+     before = s->tx_samples;
+     pl080_pace_request(s->dmac0, S5L8702_I2S_DMA_IIS0_TX);
++    i2s_pcm_sink_flush();
+     moved = s->tx_samples - before;   /* 16-bit samples this chunk */
+ 
+     /* Advance the HLE PCM cursor by what the burst actually consumed. */
+@@ -640,6 +777,7 @@
+             ipod_classic_hle_np_notify_play_start();
+             ipod_classic_np_overlay_notify_play_start();
+         } else if (!s->tx_running && was_running) {
++            i2s_pcm_sink_flush();
+             i2s_pace_disarm(s);
+         }
+         break;
+@@ -700,6 +838,10 @@
+     i2s_live.primed = false;
+     i2s_live.rd = 0;
+     i2s_live.wr = 0;
++    pthread_mutex_lock(&i2s_sink_lock);
++    i2s_sink_bytes = 0;
++    i2s_sink_rate = 0;
++    pthread_mutex_unlock(&i2s_sink_lock);
+ }
+ 
+ static void ipod_classic_i2s_realize(DeviceState *dev, Error **errp)

@@ -1,0 +1,29 @@
+# Native cross-compilation artifacts
+native/deps/
+native/build/
+
+# Gradle & Android build artifacts
+.gradle/
+app/build/
+build/
+.cxx/
+captures/
+local.properties
+
+# Keystores & signing secrets
+*.keystore
+*.jks
+
+# Firmware, disk images, and Apple binaries (never commit!)
+*.img
+*.bin
+*.ipsw
+*.qcow2
+
+# Superpowers scratch state
+.superpowers/
+
+# IDE & OS metadata
+.idea/
+*.iml
+.DS_Store

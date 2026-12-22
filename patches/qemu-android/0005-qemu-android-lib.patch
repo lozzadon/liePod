@@ -1,0 +1,95 @@
+From: liePod <liepod@local>
+Subject: [PATCH 5/5] build: add android_shared_lib option to build libqemu-ipod.so
+
+diff --git a/meson_options.txt b/meson_options.txt
+--- a/meson_options.txt
++++ b/meson_options.txt
+@@ -34,6 +34,8 @@
+ option('coroutine_backend', type: 'combo',
+        choices: ['ucontext', 'sigaltstack', 'windows', 'auto'],
+        value: 'auto', description: 'coroutine backend to use')
++option('android_shared_lib', type : 'boolean', value : false,
++       description: 'Build libqemu-ipod.so shared library instead of system emulator executable (omits main())')
+ 
+ # Everything else can be set via --enable/--disable-* option
+ # on the configure script command line.  After adding an option
+diff --git a/scripts/meson-buildoptions.py b/scripts/meson-buildoptions.py
+--- a/scripts/meson-buildoptions.py
++++ b/scripts/meson-buildoptions.py
+@@ -28,6 +28,7 @@
+ # Options with nonstandard names (e.g. --with/--without) or OS-dependent
+ # defaults.  Try not to add any.
+ SKIP_OPTIONS = {
++    "android_shared_lib",
+     "default_devices",
+     "fuzzing_engine",
+ }
+diff --git a/meson.build b/meson.build
+--- a/meson.build
++++ b/meson.build
+@@ -3847,28 +3847,46 @@
+                  name_suffix: 'fa')
+ 
+   if target.endswith('-softmmu')
+-    execs = [{
+-      'name': 'qemu-system-' + target_name,
+-      'win_subsystem': 'console',
+-      'sources': files('system/main.c'),
+-      'dependencies': []
+-    }]
+-    if targetos == 'windows' and (sdl.found() or gtk.found())
+-      execs += [{
+-        'name': 'qemu-system-' + target_name + 'w',
+-        'win_subsystem': 'windows',
++    if get_option('android_shared_lib')
++      shared_lib_name = target_name == 'arm' ? 'qemu-ipod' : 'qemu-' + target_name
++      shared_lib_link_args = emulator_link_args + [
++        '-Wl,-soname,lib' + shared_lib_name + '.so',
++        '-Wl,-z,max-page-size=16384',
++      ]
++      emulator = shared_library(shared_lib_name,
++                 sources: [],
++                 install: true,
++                 c_args: c_args,
++                 dependencies: arch_deps + deps,
++                 objects: lib.extract_all_objects(recursive: true),
++                 link_args: shared_lib_link_args,
++                 gnu_symbol_visibility: 'default')
++      emulators += {'qemu-system-' + target_name : emulator}
++      execs = []
++    else
++      execs = [{
++        'name': 'qemu-system-' + target_name,
++        'win_subsystem': 'console',
+         'sources': files('system/main.c'),
+         'dependencies': []
+       }]
+-    endif
+-    if get_option('fuzzing')
+-      specific_fuzz = specific_fuzz_ss.apply(config_target, strict: false)
+-      execs += [{
+-        'name': 'qemu-fuzz-' + target_name,
+-        'win_subsystem': 'console',
+-        'sources': specific_fuzz.sources(),
+-        'dependencies': specific_fuzz.dependencies(),
+-      }]
++      if targetos == 'windows' and (sdl.found() or gtk.found())
++        execs += [{
++          'name': 'qemu-system-' + target_name + 'w',
++          'win_subsystem': 'windows',
++          'sources': files('system/main.c'),
++          'dependencies': []
++        }]
++      endif
++      if get_option('fuzzing')
++        specific_fuzz = specific_fuzz_ss.apply(config_target, strict: false)
++        execs += [{
++          'name': 'qemu-fuzz-' + target_name,
++          'win_subsystem': 'console',
++          'sources': specific_fuzz.sources(),
++          'dependencies': specific_fuzz.dependencies(),
++        }]
++      endif
+     endif
+   else
+     execs = [{

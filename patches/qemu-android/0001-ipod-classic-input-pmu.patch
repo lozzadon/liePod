@@ -1,0 +1,130 @@
+From: liePod <liepod@local>
+Subject: [PATCH 1/5] ipod_classic: add click wheel injection and PMU hold switch hooks
+
+diff --git a/include/hw/arm/ipod_classic/ipod_classic_wheel.h b/include/hw/arm/ipod_classic/ipod_classic_wheel.h
+--- a/include/hw/arm/ipod_classic/ipod_classic_wheel.h
++++ b/include/hw/arm/ipod_classic/ipod_classic_wheel.h
+@@ -350,4 +350,13 @@
+      */
+ };
+ 
++/*
++ * Host-side input injection for embedded frontends without a keyboard handler.
++ * Must be called with the QEMU BQL held (or from the main loop thread).
++ * `delta_ticks` is added to pending_steps (positive = clockwise, negative =
++ * anticlockwise); `btn_mask` is a bitwise OR of S5L8702_WHEEL_BTN_*.
++ */
++void ipod_classic_wheel_inject_scroll(int delta_ticks);
++void ipod_classic_wheel_inject_button(uint32_t btn_mask, bool pressed);
++
+ #endif /* HW_ARM_IPOD_CLASSIC_WHEEL_H */
+diff --git a/hw/arm/ipod_classic/ipod_classic_wheel.c b/hw/arm/ipod_classic/ipod_classic_wheel.c
+--- a/hw/arm/ipod_classic/ipod_classic_wheel.c
++++ b/hw/arm/ipod_classic/ipod_classic_wheel.c
+@@ -51,6 +51,7 @@
+ static uint64_t wheel_dropped;      /* words lost because the FIFO was full */
+ static uint64_t wheel_commands;     /* WHEELGO kicks */
+ static uint64_t wheel_irq_raises;   /* rising edges on IRQ 23 */
++static IPodClassicWheelState *wheel_singleton;
+ 
+ static bool wheel_trace_on(void)
+ {
+@@ -392,6 +393,41 @@
+     wheel_kick(s);
+ }
+ 
++void ipod_classic_wheel_inject_scroll(int delta_ticks)
++{
++    IPodClassicWheelState *s = wheel_singleton;
++
++    if (!s || delta_ticks == 0) {
++        return;
++    }
++    s->pending_steps += (int32_t)delta_ticks;
++    s->touched = true;
++    s->untouch_at = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + s->untouch_ns;
++    wheel_kick(s);
++}
++
++void ipod_classic_wheel_inject_button(uint32_t btn_mask, bool pressed)
++{
++    IPodClassicWheelState *s = wheel_singleton;
++    uint32_t mask = btn_mask & (S5L8702_WHEEL_BTN_SELECT
++                              | S5L8702_WHEEL_BTN_RIGHT
++                              | S5L8702_WHEEL_BTN_LEFT
++                              | S5L8702_WHEEL_BTN_PLAY
++                              | S5L8702_WHEEL_BTN_MENU);
++
++    if (!s || mask == 0) {
++        return;
++    }
++    if (pressed) {
++        s->buttons |= mask;
++    } else {
++        s->buttons &= ~mask;
++    }
++    s->button_repeat_until = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL)
++                           + s->button_repeat_ns;
++    wheel_kick(s);
++}
++
+ /* ------------------------------------------------------------------ */
+ /* MMIO                                                               */
+ /* ------------------------------------------------------------------ */
+@@ -580,6 +616,7 @@
+ 
+     s->tick = timer_new_ns(QEMU_CLOCK_VIRTUAL, wheel_tick, s);
+     qemu_add_kbd_event_handler(wheel_key_event, s);
++    wheel_singleton = s;
+ }
+ 
+ /*
+diff --git a/include/hw/arm/ipod_classic/ipod_classic_pmu.h b/include/hw/arm/ipod_classic/ipod_classic_pmu.h
+--- a/include/hw/arm/ipod_classic/ipod_classic_pmu.h
++++ b/include/hw/arm/ipod_classic/ipod_classic_pmu.h
+@@ -122,4 +122,11 @@
+     bool wrote_data;
+ };
+ 
++/*
++ * Control the PCF50635 hold switch state (GPIOSTAT bit 1, active-low).
++ * When `locked` is true, GPIOSTAT reports 0 (hold engaged); when false
++ * (default), GPIOSTAT reports PCF50635_GPIOSTAT_HOLD_OFF (open).
++ */
++void ipod_classic_pmu_set_hold(bool locked);
++
+ #endif
+diff --git a/hw/arm/ipod_classic/ipod_classic_pmu.c b/hw/arm/ipod_classic/ipod_classic_pmu.c
+--- a/hw/arm/ipod_classic/ipod_classic_pmu.c
++++ b/hw/arm/ipod_classic/ipod_classic_pmu.c
+@@ -53,6 +53,7 @@
+ #include "qemu/osdep.h"
+ #include "qemu/log.h"
+ #include "qemu/module.h"
++#include "qemu/atomic.h"
+ #include "hw/i2c/i2c.h"
+ #include "migration/vmstate.h"
+ #include "sysemu/rtc.h"
+@@ -68,6 +69,13 @@
+  * of the same number is UNDETERMINED, so the honest thing is to be able to vary
+  * it and see, rather than to assume the two firmwares scale it alike.
+  */
++static bool pmu_hold_locked;
++
++void ipod_classic_pmu_set_hold(bool locked)
++{
++    qatomic_set(&pmu_hold_locked, locked);
++}
++
+ static uint32_t pmu_battery_raw(void)
+ {
+     const char *e = getenv("PMUBATT");
+@@ -114,7 +122,7 @@
+          * stored value is not reliably HOLD_OFF; forcing the read makes the
+          * keycode dispatcher's gate see "open" no matter what was written.
+          */
+-        val = PCF50635_GPIOSTAT_HOLD_OFF;
++        val = qatomic_read(&pmu_hold_locked) ? 0 : PCF50635_GPIOSTAT_HOLD_OFF;
+         break;
+     case PCF5063X_REG_OOCSTAT:
+         /*

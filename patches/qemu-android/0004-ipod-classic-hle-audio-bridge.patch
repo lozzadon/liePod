@@ -1,0 +1,642 @@
+From: liePod <liepod@local>
+Subject: [PATCH 4/5] ipod_classic: replace popen/tmp HLE audio paths with host callbacks
+
+diff --git a/include/hw/arm/ipod_classic/ipod_classic_hle_audio.h b/include/hw/arm/ipod_classic/ipod_classic_hle_audio.h
+--- a/include/hw/arm/ipod_classic/ipod_classic_hle_audio.h
++++ b/include/hw/arm/ipod_classic/ipod_classic_hle_audio.h
+@@ -123,4 +123,78 @@
+ const char *ipod_classic_hle_audio_track_artist(void);
+ const char *ipod_classic_hle_audio_track_album(void);
+ 
++/* --- Embedded host bridge callbacks (no subprocess execution) -------------- */
++
++/*
++ * Metadata probe callback replacing subprocess ffprobe. Must write a
++ * NUL-terminated UTF-8 tag value into out[0..n) and return true on success.
++ * Invoked on the hle-audio-decode worker thread with no bridge lock held.
++ */
++typedef bool (*ipod_hle_probe_cb)(const char *path, const char *key,
++                                  char *out, size_t n, void *opaque);
++
++/*
++ * Audio decode callback replacing subprocess ffmpeg. Must decode `path` to
++ * interleaved 16-bit signed little-endian stereo PCM at 44100 Hz, store the
++ * byte count in *out_bytes, and return a non-NULL buffer on success (or NULL
++ * on failure). Invoked on the hle-audio-decode worker thread with no bridge
++ * lock held.
++ */
++typedef uint8_t *(*ipod_hle_decode_cb)(const char *path, size_t *out_bytes,
++                                       void *opaque);
++
++/*
++ * Release callback paired with ipod_hle_decode_cb. When non-NULL, the shim
++ * copies the returned PCM into its own g_malloc buffer and immediately calls
++ * free_cb(raw, opaque), preventing cross-library allocator mismatches. When
++ * NULL, the returned buffer must be g_malloc-compatible and is freed via
++ * g_free.
++ */
++typedef void (*ipod_hle_free_cb)(uint8_t *ptr, void *opaque);
++
++/*
++ * Register host decode, metadata-probe, and PCM-release callbacks.
++ *
++ * Threading & lifetime contract:
++ * - Updates are serialized by an internal mutex and persist across
++ *   ipod_classic_hle_audio_init(), so this may be called before qemu_init().
++ * - The worker snapshots {probe, decode, free_cb, opaque} atomically under the
++ *   mutex and releases the mutex before invoking any callback.
++ * - Because callbacks run unlocked on hle-audio-decode, callers replacing or
++ *   clearing callbacks while the worker may be running must keep any prior
++ *   `opaque` context (and callback code) valid until any in-flight call
++ *   finishes or the worker thread has stopped.
++ */
++void ipod_classic_hle_audio_set_decoder_cbs(ipod_hle_probe_cb probe,
++                                            ipod_hle_decode_cb decode,
++                                            ipod_hle_free_cb free_cb,
++                                            void *opaque);
++
++/*
++ * Set the directory used for temporary track extraction files
++ * ("<dir>/hle_track_XXXXXX.m4a"). Falls back to getenv("TMPDIR") when unset.
++ * Updates and worker snapshots are mutex-synchronized; persists across
++ * ipod_classic_hle_audio_init().
++ */
++void ipod_classic_hle_audio_set_cache_dir(const char *dir);
++
++/*
++ * Register an optional block-layer read callback (e.g. backed by bdrv_pread on
++ * the active qcow2 overlay). Must return 0 on success and < 0 on error. Used
++ * for both FAT32 scanning and track extraction; when unset, falls back to
++ * open(HLE_AUDIO_DISK, O_RDONLY) + pread().
++ *
++ * Threading & lifetime contract:
++ * - Updates are serialized by an internal mutex and persist across
++ *   ipod_classic_hle_audio_init().
++ * - Each scan/extract snapshots {read_cb, opaque} atomically under the mutex
++ *   and invokes read_cb unlocked on the hle-audio-decode worker thread.
++ * - Callers accessing QEMU block state must synchronize with the BQL / main
++ *   loop, and must keep any prior `opaque` context valid until any in-flight
++ *   scan/extract call completes or the worker thread has stopped.
++ */
++void ipod_classic_hle_audio_set_blk_reader(
++    int (*read_cb)(uint64_t off, uint32_t len, void *buf, void *opaque),
++    void *opaque);
++
+ #endif /* IPOD_CLASSIC_HLE_AUDIO_H */
+diff --git a/hw/arm/ipod_classic/ipod_classic_hle_audio.c b/hw/arm/ipod_classic/ipod_classic_hle_audio.c
+--- a/hw/arm/ipod_classic/ipod_classic_hle_audio.c
++++ b/hw/arm/ipod_classic/ipod_classic_hle_audio.c
+@@ -72,6 +72,7 @@
+ 
+ #include <fcntl.h>
+ #include <unistd.h>
++#include <pthread.h>
+ 
+ /*
+  * I2S transmit-sample count past which a read of the FAT data region is taken to
+@@ -141,7 +142,7 @@
+     int         decode_gen;         /* bumped on each decode request           */
+     int         decoded_gen;        /* last generation the worker installed     */
+ 
+-    /* Current track tags (from ffprobe), for the Now Playing overlay. */
++    /* Current track tags (from probe callback), for the Now Playing overlay. */
+     char        cur_title[96];
+     char        cur_artist[96];
+     char        cur_album[96];
+@@ -154,6 +155,119 @@
+ 
+ static HLEAudioState hle;
+ 
++/*
++ * Host bridge configuration lives outside `hle` so memset(&hle, 0, ...) in
++ * ipod_classic_hle_audio_init() preserves callbacks registered before
++ * qemu_init(). All reads/writes are serialized by `hle_bridge_lock`, and
++ * worker code snapshots structs/paths locally before releasing the lock.
++ */
++typedef struct {
++    ipod_hle_probe_cb probe;
++    ipod_hle_decode_cb decode;
++    ipod_hle_free_cb free_cb;
++    void *opaque;
++} HLEDecoderCbs;
++
++typedef struct {
++    int (*read_cb)(uint64_t off, uint32_t len, void *buf, void *opaque);
++    void *opaque;
++} HLEBlkReader;
++
++static pthread_mutex_t hle_bridge_lock = PTHREAD_MUTEX_INITIALIZER;
++static HLEDecoderCbs hle_decoder_cbs;
++static HLEBlkReader hle_blk_reader;
++static char hle_cache_dir[1024];
++
++void ipod_classic_hle_audio_set_decoder_cbs(ipod_hle_probe_cb probe,
++                                            ipod_hle_decode_cb decode,
++                                            ipod_hle_free_cb free_cb,
++                                            void *opaque)
++{
++    pthread_mutex_lock(&hle_bridge_lock);
++    hle_decoder_cbs.probe = probe;
++    hle_decoder_cbs.decode = decode;
++    hle_decoder_cbs.free_cb = free_cb;
++    hle_decoder_cbs.opaque = opaque;
++    pthread_mutex_unlock(&hle_bridge_lock);
++}
++
++void ipod_classic_hle_audio_set_cache_dir(const char *dir)
++{
++    pthread_mutex_lock(&hle_bridge_lock);
++    if (dir && *dir) {
++        g_strlcpy(hle_cache_dir, dir, sizeof(hle_cache_dir));
++    } else {
++        hle_cache_dir[0] = '\0';
++    }
++    pthread_mutex_unlock(&hle_bridge_lock);
++}
++
++void ipod_classic_hle_audio_set_blk_reader(
++    int (*read_cb)(uint64_t off, uint32_t len, void *buf, void *opaque),
++    void *opaque)
++{
++    pthread_mutex_lock(&hle_bridge_lock);
++    hle_blk_reader.read_cb = read_cb;
++    hle_blk_reader.opaque = opaque;
++    pthread_mutex_unlock(&hle_bridge_lock);
++}
++
++static HLEDecoderCbs hle_snapshot_decoder_cbs(void)
++{
++    HLEDecoderCbs cbs;
++
++    pthread_mutex_lock(&hle_bridge_lock);
++    cbs = hle_decoder_cbs;
++    pthread_mutex_unlock(&hle_bridge_lock);
++    return cbs;
++}
++
++static HLEBlkReader hle_snapshot_blk_reader(void)
++{
++    HLEBlkReader br;
++
++    pthread_mutex_lock(&hle_bridge_lock);
++    br = hle_blk_reader;
++    pthread_mutex_unlock(&hle_bridge_lock);
++    return br;
++}
++
++static void hle_snapshot_cache_dir(char *out, size_t n)
++{
++    pthread_mutex_lock(&hle_bridge_lock);
++    g_strlcpy(out, hle_cache_dir, n);
++    pthread_mutex_unlock(&hle_bridge_lock);
++}
++
++/*
++ * Read all `len` bytes at `off` from the snapshotted block reader callback
++ * (0 on success, < 0 on error) or fall back to pread(fd, ...).
++ */
++static bool hle_disk_pread_all(const HLEBlkReader *br, int fd, void *buf,
++                               uint32_t len, uint64_t off)
++{
++    uint8_t *p = buf;
++    uint32_t done = 0;
++
++    if (br && br->read_cb) {
++        return br->read_cb(off, len, buf, br->opaque) == 0;
++    }
++    if (fd < 0) {
++        return false;
++    }
++    while (done < len) {
++        ssize_t got = pread(fd, p + done, len - done, (off_t)(off + done));
++        if (got <= 0) {
++            if (got < 0 && errno == EINTR) {
++                continue;
++            }
++            return false;
++        }
++        done += (uint32_t)got;
++    }
++    return true;
++}
++
+ static bool hle_env_on(const char *name)
+ {
+     const char *e = getenv(name);
+@@ -178,6 +292,7 @@
+ }
+ 
+ typedef struct {
++    HLEBlkReader br;
+     int      fd;
+     uint32_t bps;           /* bytes per sector                               */
+     uint32_t cbytes;        /* bytes per cluster                              */
+@@ -228,8 +343,8 @@
+ 
+     while (c >= 2 && c < 0x0FFFFFF8 && guard++ < 100000) {
+         buf = g_realloc(buf, len + fs->cbytes);
+-        if (pread(fs->fd, buf + len, fs->cbytes, hle_clus_off(fs, c))
+-                != (ssize_t)fs->cbytes) {
++        if (!hle_disk_pread_all(&fs->br, fs->fd, buf + len, fs->cbytes,
++                                hle_clus_off(fs, c))) {
+             break;
+         }
+         len += fs->cbytes;
+@@ -300,16 +415,22 @@
+  */
+ static void hle_scan_disk(void)
+ {
+-    int fd = open(hle.disk_path, O_RDONLY);
+-    uint8_t mbr[512], bpb[512];
++    HLEBlkReader br = hle_snapshot_blk_reader();
++    int fd = -1;
++    uint8_t mbr[512], bpb[512] = { 0 };
+     HLEFat fs = { 0 };
+     uint64_t part_off = 0;
+     uint32_t rsvd, nfat, fatsz, rootclus, spc;
++    bool found_bpb = false;
+ 
+-    if (fd < 0) {
+-        fprintf(stderr, "HLE_AUDIO: cannot open disk '%s'\n", hle.disk_path);
+-        return;
++    if (!br.read_cb) {
++        fd = open(hle.disk_path, O_RDONLY);
++        if (fd < 0) {
++            fprintf(stderr, "HLE_AUDIO: cannot open disk '%s'\n", hle.disk_path);
++            return;
++        }
+     }
++    fs.br = br;
+     fs.fd = fd;
+ 
+     /*
+@@ -320,8 +441,10 @@
+      * use the first candidate that has a valid FAT boot signature (jump opcode +
+      * 0x55AA). Disk-layout-agnostic; no hard-coded offset.
+      */
+-    if (pread(fd, mbr, 512, 0) != 512) {
+-        close(fd);
++    if (!hle_disk_pread_all(&br, fd, mbr, 512, 0)) {
++        if (fd >= 0) {
++            close(fd);
++        }
+         return;
+     }
+     {
+@@ -336,19 +459,21 @@
+             }
+         }
+         for (int i = 0; i < nc; i++) {
+-            if (pread(fd, bpb, 512, cands[i]) == 512 &&
++            if (hle_disk_pread_all(&br, fd, bpb, 512, cands[i]) &&
+                 (bpb[0] == 0xEB || bpb[0] == 0xE9) &&
+                 bpb[510] == 0x55 && bpb[511] == 0xAA &&
+                 hle_le16(bpb + 11) != 0 && bpb[13] != 0) {
+                 part_off = cands[i];
++                found_bpb = true;
+                 break;
+             }
+         }
+     }
+-    if (part_off == 0 && !((bpb[0] == 0xEB || bpb[0] == 0xE9) &&
+-                           bpb[510] == 0x55 && bpb[511] == 0xAA)) {
++    if (!found_bpb) {
+         fprintf(stderr, "HLE_AUDIO: no FAT boot sector found\n");
+-        close(fd);
++        if (fd >= 0) {
++            close(fd);
++        }
+         return;
+     }
+     fs.bps  = hle_le16(bpb + 11);
+@@ -360,7 +485,9 @@
+     if (fs.bps == 0 || spc == 0 || fatsz == 0) {
+         fprintf(stderr, "HLE_AUDIO: unsupported FAT (bps=%u spc=%u fatsz=%u)\n",
+                 fs.bps, spc, fatsz);
+-        close(fd);
++        if (fd >= 0) {
++            close(fd);
++        }
+         return;
+     }
+     fs.cbytes = fs.bps * spc;
+@@ -369,10 +496,12 @@
+     fs.data_start = fat_start + (uint64_t)nfat * fatsz * fs.bps;
+     hle.data_start = fs.data_start;
+     fs.fat = g_malloc(fs.fat_bytes);
+-    if (pread(fd, fs.fat, fs.fat_bytes, fat_start) != (ssize_t)fs.fat_bytes) {
++    if (!hle_disk_pread_all(&br, fd, fs.fat, fs.fat_bytes, fat_start)) {
+         fprintf(stderr, "HLE_AUDIO: cannot read FAT\n");
+         g_free(fs.fat);
+-        close(fd);
++        if (fd >= 0) {
++            close(fd);
++        }
+         return;
+     }
+ 
+@@ -397,9 +526,10 @@
+         hle.unique_song = true;
+     } else if (hle.ntracks > 1) {
+         uint8_t *a = g_malloc(65536), *b = g_malloc(65536);
+-        hle.unique_song = (pread(fd, a, 65536, hle.tracks[0].file_off) == 65536);
++        hle.unique_song = hle_disk_pread_all(&br, fd, a, 65536,
++                                             hle.tracks[0].file_off);
+         for (int k = 1; k < hle.ntracks && hle.unique_song; k++) {
+-            if (pread(fd, b, 65536, hle.tracks[k].file_off) != 65536 ||
++            if (!hle_disk_pread_all(&br, fd, b, 65536, hle.tracks[k].file_off) ||
+                 memcmp(a, b, 65536) != 0) {
+                 hle.unique_song = false;
+             }
+@@ -409,7 +539,9 @@
+     }
+ 
+     g_free(fs.fat);
+-    close(fd);
++    if (fd >= 0) {
++        close(fd);
++    }
+ 
+     if (hle.trace) {
+         fprintf(stderr, "HLE_AUDIO: FAT scan found %d audio file(s)%s\n",
+@@ -424,27 +556,28 @@
+  * ffmpeg to 16-bit stereo 44100 PCM. Runs on the worker thread so the ~1 s
+  * decode never stalls the vCPU or the drain timer.
+  */
+-/* Read one format/stream tag from a media file via ffprobe into out[0..n).
+- * Leaves out[0]=0 on any failure. */
+-static void hle_probe_tag(const char *file, const char *key, char *out, size_t n)
+-{
+-    char cmd[1400];
+-    FILE *pp;
+-    size_t got = 0;
++/* Read one format/stream tag from a media file via the snapshotted probe
++ * callback into out[0..n). Leaves out[0]=0 on any failure. */
++static void hle_probe_tag(const HLEDecoderCbs *cbs, const char *file,
++                          const char *key, char *out, size_t n)
++{
++    size_t len;
+ 
++    if (!out || n == 0) {
++        return;
++    }
+     out[0] = '\0';
+-    snprintf(cmd, sizeof(cmd),
+-             "ffprobe -v quiet -show_entries format_tags=%s:stream_tags=%s "
+-             "-of default=nw=1:nk=1 '%s' 2>/dev/null", key, key, file);
+-    pp = popen(cmd, "r");
+-    if (!pp) {
++    if (!cbs || !cbs->probe) {
++        return;
++    }
++    if (!cbs->probe(file, key, out, n, cbs->opaque)) {
++        out[0] = '\0';
+         return;
+     }
+-    got = fread(out, 1, n - 1, pp);
+-    pclose(pp);
+-    out[got] = '\0';
++    out[n - 1] = '\0';
++    len = strlen(out);
+     /* Trim trailing newline(s)/CR and any extra lines (keep the first). */
+-    for (size_t i = 0; i < got; i++) {
++    for (size_t i = 0; i < len; i++) {
+         if (out[i] == '\n' || out[i] == '\r') {
+             out[i] = '\0';
+             break;
+@@ -454,20 +587,43 @@
+ 
+ static uint8_t *hle_decode_track(int k, size_t *out_used)
+ {
++    HLEDecoderCbs cbs = hle_snapshot_decoder_cbs();
++    HLEBlkReader br = hle_snapshot_blk_reader();
++    char cache_dir[sizeof(hle_cache_dir)];
+     HLETrack *t;
+-    char tmp[] = "/tmp/hle_track_XXXXXX.m4a";
+-    char cmd[1200];
+-    int tfd, dfd;
++    const char *dir;
++    char tmp[1088];
++    int tmp_n;
++    int tfd = -1, dfd = -1;
++    bool have_tmp = false;
++    bool extract_ok = true;
+     uint64_t off, len;
+-    uint8_t *fbuf;
+-    FILE *pp;
++    uint8_t *fbuf = NULL;
++    uint8_t *raw = NULL;
+     uint8_t *pcm = NULL;
+-    size_t cap = 0, used = 0;
++    size_t used = 0;
+ 
+     *out_used = 0;
+     if (k < 0 || k >= hle.ntracks) {
+         return NULL;
+     }
++    if (!cbs.decode) {
++        fprintf(stderr, "HLE_AUDIO: no decode callback registered\n");
++        return NULL;
++    }
++    hle_snapshot_cache_dir(cache_dir, sizeof(cache_dir));
++    dir = cache_dir[0] ? cache_dir : getenv("TMPDIR");
++    if (!dir || !*dir) {
++        fprintf(stderr, "HLE_AUDIO: cache dir not set and TMPDIR unset\n");
++        return NULL;
++    }
++    tmp_n = snprintf(tmp, sizeof(tmp), "%s/hle_track_XXXXXX.m4a", dir);
++    if (tmp_n < 0 || (size_t)tmp_n >= sizeof(tmp)) {
++        fprintf(stderr, "HLE_AUDIO: temp path too long for cache dir '%s'\n",
++                dir);
++        return NULL;
++    }
++
+     t = &hle.tracks[k];
+     off = t->file_off;
+     len = t->size;
+@@ -475,66 +631,113 @@
+     /* Extract the whole audio file (contiguous on this image) to a temp. */
+     tfd = mkstemps(tmp, 4);
+     if (tfd < 0) {
+-        fprintf(stderr, "HLE_AUDIO: mkstemps failed\n");
++        fprintf(stderr, "HLE_AUDIO: mkstemps failed in '%s'\n", dir);
+         return NULL;
+     }
+-    dfd = open(hle.disk_path, O_RDONLY);
+-    if (dfd < 0) {
+-        close(tfd);
+-        return NULL;
++    have_tmp = true;
++
++    if (!br.read_cb) {
++        dfd = open(hle.disk_path, O_RDONLY);
++        if (dfd < 0) {
++            fprintf(stderr, "HLE_AUDIO: cannot open disk '%s'\n",
++                    hle.disk_path);
++            goto cleanup;
++        }
+     }
++
+     fbuf = g_malloc(1u << 20);
+     for (uint64_t done = 0; done < len; ) {
+         size_t want = MIN((uint64_t)(1u << 20), len - done);
+-        ssize_t got = pread(dfd, fbuf, want, off + done);
+-        if (got <= 0) {
++        size_t wdone = 0;
++
++        if (!hle_disk_pread_all(&br, dfd, fbuf, (uint32_t)want, off + done)) {
++            extract_ok = false;
+             break;
+         }
+-        if (write(tfd, fbuf, got) != got) {
++        while (wdone < want) {
++            ssize_t w = write(tfd, fbuf + wdone, want - wdone);
++            if (w < 0) {
++                if (errno == EINTR) {
++                    continue;
++                }
++                extract_ok = false;
++                break;
++            }
++            if (w == 0) {
++                extract_ok = false;
++                break;
++            }
++            wdone += (size_t)w;
++        }
++        if (!extract_ok) {
+             break;
+         }
+-        done += got;
++        done += want;
+     }
+     g_free(fbuf);
+-    close(dfd);
++    fbuf = NULL;
++    if (dfd >= 0) {
++        close(dfd);
++        dfd = -1;
++    }
+     close(tfd);
++    tfd = -1;
+ 
+-    /* Decode to raw s16le stereo 44100 on stdout. */
+-    snprintf(cmd, sizeof(cmd),
+-             "ffmpeg -v error -i '%s' -f s16le -ar 44100 -ac 2 - 2>/dev/null",
+-             tmp);
+-    pp = popen(cmd, "r");
+-    if (!pp) {
+-        fprintf(stderr, "HLE_AUDIO: popen(ffmpeg) failed\n");
+-        unlink(tmp);
+-        return NULL;
+-    }
+-    for (;;) {
+-        if (used + (1u << 16) > cap) {
+-            cap = cap ? cap * 2 : (1u << 20);
+-            pcm = g_realloc(pcm, cap);
+-        }
+-        size_t got = fread(pcm + used, 1, 1u << 16, pp);
+-        used += got;
+-        if (got == 0) {
+-            break;
++    if (!extract_ok) {
++        fprintf(stderr, "HLE_AUDIO: failed extracting track %d\n", k);
++        goto cleanup;
++    }
++
++    /* Decode to raw s16le stereo 44100 via the snapshotted decoder callback. */
++    raw = cbs.decode(tmp, &used, cbs.opaque);
++    if (raw) {
++        if (used > 0) {
++            if (cbs.free_cb) {
++                pcm = g_try_malloc(used);
++                if (!pcm) {
++                    cbs.free_cb(raw, cbs.opaque);
++                    fprintf(stderr, "HLE_AUDIO: out of memory allocating %zu bytes for track %d\n",
++                            used, k);
++                    goto cleanup;
++                }
++                memcpy(pcm, raw, used);
++                cbs.free_cb(raw, cbs.opaque);
++            } else {
++                pcm = raw;
++            }
++        } else {
++            if (cbs.free_cb) {
++                cbs.free_cb(raw, cbs.opaque);
++            } else {
++                g_free(raw);
++            }
+         }
++        raw = NULL;
+     }
+-    pclose(pp);
+ 
+-    /* Real title/artist/album for the Now Playing overlay (ffprobe; no new
+-     * dependency). Fall back to the FAT 8.3 name when a tag is absent. */
+-    hle_probe_tag(tmp, "title",  hle.cur_title,  sizeof(hle.cur_title));
+-    hle_probe_tag(tmp, "artist", hle.cur_artist, sizeof(hle.cur_artist));
+-    hle_probe_tag(tmp, "album",  hle.cur_album,  sizeof(hle.cur_album));
++    /* Real title/artist/album for the Now Playing overlay via probe callback.
++     * Fall back to the FAT 8.3 name when a tag is absent. */
++    hle_probe_tag(&cbs, tmp, "title",  hle.cur_title,  sizeof(hle.cur_title));
++    hle_probe_tag(&cbs, tmp, "artist", hle.cur_artist, sizeof(hle.cur_artist));
++    hle_probe_tag(&cbs, tmp, "album",  hle.cur_album,  sizeof(hle.cur_album));
+     if (!hle.cur_title[0]) {
+         g_strlcpy(hle.cur_title, t->name, sizeof(hle.cur_title));
+     }
+ 
+-    unlink(tmp);
++cleanup:
++    g_free(fbuf);
++    if (dfd >= 0) {
++        close(dfd);
++    }
++    if (tfd >= 0) {
++        close(tfd);
++    }
++    if (have_tmp) {
++        unlink(tmp);
++    }
+ 
+-    if (used == 0) {
+-        fprintf(stderr, "HLE_AUDIO: ffmpeg produced no PCM for track %d\n", k);
++    if (!pcm || used == 0) {
++        fprintf(stderr, "HLE_AUDIO: decoder produced no PCM for track %d\n", k);
+         g_free(pcm);
+         return NULL;
+     }
+@@ -988,14 +1185,19 @@
+     hle.chosen = -1;
+     hle.force_track = -1;
+ 
++    HLEBlkReader br = hle_snapshot_blk_reader();
++
+     disk = getenv("HLE_AUDIO_DISK");
+-    if (!disk || !*disk) {
++    if ((!disk || !*disk) && !br.read_cb) {
+         fprintf(stderr, "HLE_AUDIO: HLE_AUDIO_DATAPATH set but HLE_AUDIO_DISK is "
+-                "not -- cannot decode the guest's song; shim disabled\n");
++                "not and no block reader is registered -- cannot decode the "
++                "guest's song; shim disabled\n");
+         hle.enabled = false;
+         return;
+     }
+-    g_strlcpy(hle.disk_path, disk, sizeof(hle.disk_path));
++    if (disk && *disk) {
++        g_strlcpy(hle.disk_path, disk, sizeof(hle.disk_path));
++    }
+ 
+     if (getenv("HLE_AUDIO_TRACK")) {
+         hle.force_track = atoi(getenv("HLE_AUDIO_TRACK"));
+@@ -1006,8 +1208,8 @@
+     qemu_thread_create(&hle.worker, "hle-audio-decode", hle_worker, NULL,
+                        QEMU_THREAD_JOINABLE);
+ 
+-    fprintf(stderr, "HLE_AUDIO: data-path HLE armed (disk '%s'%s) -- host "
++    fprintf(stderr, "HLE_AUDIO: data-path HLE armed (source '%s'%s) -- host "
+             "decodes the guest's own song into the guest's own I2S DMA\n",
+-            hle.disk_path,
++            br.read_cb ? "blk-reader" : hle.disk_path,
+             hle.force_track >= 0 ? " forced-track" : " auto-identify");
+ }

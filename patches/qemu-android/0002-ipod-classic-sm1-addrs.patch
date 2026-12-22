@@ -1,0 +1,91 @@
+From: liePod <liepod@local>
+Subject: [PATCH 2/5] ipod_classic: allow SM1 slot ring addresses to be overridden via env
+
+diff --git a/hw/arm/ipod_classic/ipod_classic_sm1.c b/hw/arm/ipod_classic/ipod_classic_sm1.c
+--- a/hw/arm/ipod_classic/ipod_classic_sm1.c
++++ b/hw/arm/ipod_classic/ipod_classic_sm1.c
+@@ -254,9 +254,81 @@
+  *
+  * Gated by SM1_SLOTS so the default build stays byte-for-byte as measured.
+  */
+-#define SM1_SLOT_DESC        0x2203ff28   /* [table+4]  engine descriptor  */
+-#define SM1_SLOT_ARRAY       0x22038000   /* [table+12] per-slot state     */
+-#define SM1_SLOT_PCM         0x22038100   /* [table+16] the PCM ring       */
++#define SM1_SLOT_DESC_DEFAULT   0x2203ff28u  /* [table+4]  engine descriptor  */
++#define SM1_SLOT_ARRAY_DEFAULT  0x22038000u  /* [table+12] per-slot state     */
++#define SM1_SLOT_PCM_DEFAULT    0x22038100u  /* [table+16] the PCM ring       */
++
++static uint32_t sm1_slot_addr_env(const char *name, uint32_t def)
++{
++    const char *e = getenv(name);
++    const char *p;
++    char *end = NULL;
++    unsigned long v;
++
++    if (!e) {
++        return def;
++    }
++    p = e;
++    while (isspace((unsigned char)*p)) {
++        p++;
++    }
++    if (*p == '\0' || *p == '-') {
++        return def;
++    }
++    errno = 0;
++    v = strtoul(p, &end, 0);
++    if (end == p) {
++        return def;
++    }
++    /* Reject incomplete hex prefixes such as "0x" or "0xZZZ". */
++    if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X') && end == p + 1) {
++        return def;
++    }
++    while (isspace((unsigned char)*end)) {
++        end++;
++    }
++    if (*end != '\0' || errno == ERANGE || v > UINT32_MAX) {
++        return def;
++    }
++    return (uint32_t)v;
++}
++
++static uint32_t sm1_slot_desc(void)
++{
++    static uint32_t addr;
++    static bool init;
++    if (!init) {
++        addr = sm1_slot_addr_env("SM1_SLOT_DESC", SM1_SLOT_DESC_DEFAULT);
++        init = true;
++    }
++    return addr;
++}
++
++static uint32_t sm1_slot_array(void)
++{
++    static uint32_t addr;
++    static bool init;
++    if (!init) {
++        addr = sm1_slot_addr_env("SM1_SLOT_ARRAY", SM1_SLOT_ARRAY_DEFAULT);
++        init = true;
++    }
++    return addr;
++}
++
++static uint32_t sm1_slot_pcm(void)
++{
++    static uint32_t addr;
++    static bool init;
++    if (!init) {
++        addr = sm1_slot_addr_env("SM1_SLOT_PCM", SM1_SLOT_PCM_DEFAULT);
++        init = true;
++    }
++    return addr;
++}
++
++#define SM1_SLOT_DESC        sm1_slot_desc()
++#define SM1_SLOT_ARRAY       sm1_slot_array()
++#define SM1_SLOT_PCM         sm1_slot_pcm()
+ #define SM1_SLOT_FRAMES      2048         /* frames per slot (DMA burst)   */
+ #define SM1_SLOT_COUNT_MAX   7            /* 7 * 4096 = 28 KiB below 0x…ff00 */
+ 

@@ -1,0 +1,3 @@
+[submodule "third_party/qemu-ipod-classic"]
+	path = third_party/qemu-ipod-classic
+	url = https://github.com/davidmonterocrespo24/qemu-ipod-classic.git
